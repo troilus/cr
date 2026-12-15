@@ -20,7 +20,23 @@
   var ST = D.stations, LN = D.lines, TR = D.trains;
   var LST = D.lineStations || {};
   var TM = D.times || {};
+  /* t.i 的变车次对（V996/V997）：routes.dat 只有 V996，别名共享同一经由/时刻。 */
+  if (D.aliases) {
+    Object.keys(D.aliases).forEach(function (a) {
+      var b = D.aliases[a];
+      if (!TR[a] && TR[b]) TR[a] = TR[b];
+      if (TM[b] && !TM[a]) TM[a] = TM[b];
+    });
+  }
   var META = window.ROUTE_META || null;   // 车站档案 + 车底/车型，懒加载（meta.js）
+  function expandMetaAliases() {
+    if (!D.aliases || !META || !META.trains) return;
+    Object.keys(D.aliases).forEach(function (a) {
+      var b = D.aliases[a];
+      if (!META.trains[a] && META.trains[b]) META.trains[a] = META.trains[b];
+    });
+  }
+  expandMetaAliases();
   var metaWait = null, ST_PY = null;
   var KEYS = Object.keys(TR).sort();
   var ST_ID = Object.create(null), LN_SET = Object.create(null);
@@ -194,6 +210,7 @@
     metaWait = new Promise(function (res) {
       loadScriptGz('meta.js', function () {
         META = window.ROUTE_META || {};
+        expandMetaAliases();
         res();
         if (cb) cb();
       });
