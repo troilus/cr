@@ -20,10 +20,12 @@
   var ST = D.stations, LN = D.lines, TR = D.trains;
   var LST = D.lineStations || {};
   var TM = D.times || {};
+  var ALIAS = D.aliases || {};            // 变车次别名（V997 -> V996）
+  var PAIRS = D.pairs || {};              // 变车次对：逐站车次号切换点 + 调向站
   /* t.i 的变车次对（V996/V997）：routes.dat 只有 V996，别名共享同一经由/时刻。 */
   if (D.aliases) {
-    Object.keys(D.aliases).forEach(function (a) {
-      var b = D.aliases[a];
+    Object.keys(ALIAS).forEach(function (a) {
+      var b = ALIAS[a];
       if (!TR[a] && TR[b]) TR[a] = TR[b];
       if (TM[b] && !TM[a]) TM[a] = TM[b];
     });
@@ -31,14 +33,59 @@
   var META = window.ROUTE_META || null;   // 车站档案 + 车底/车型，懒加载（meta.js）
   function expandMetaAliases() {
     if (!D.aliases || !META || !META.trains) return;
-    Object.keys(D.aliases).forEach(function (a) {
-      var b = D.aliases[a];
+    Object.keys(ALIAS).forEach(function (a) {
+      var b = ALIAS[a];
       if (!META.trains[a] && META.trains[b]) META.trains[a] = META.trains[b];
     });
   }
   expandMetaAliases();
   var metaWait = null, ST_PY = null;
-  var KEYS = Object.keys(TR).sort();
+  /* KEYS 只放真实经由车次，别名/变号不重复列两遍 */
+  var KEYS = Object.keys(TR).filter(function (k) { return !ALIAS[k]; }).sort();
+  function canonNo(no) {
+    no = String(no == null ? '' : no);
+    return ALIAS[no] || no;
+  }
+  function pairVar(no, tab) {
+    var p = PAIRS[canonNo(no)];
+    if (!p || !p.vars || !p.vars.length) return null;
+    var v = p.vars[tab != null ? tab : 0] || p.vars[0];
+    return { p: p, v: v };
+  }
+  function trLabel(no, tab) {
+    var x = pairVar(no, tab);
+    if (!x) return canonNo(no);
+    var c = x.v.codes || x.p.codes;
+    return c && c.length ? c.join('/') : canonNo(no);
+  }
+  var CODE2KEY = Object.create(null), TRAIN_CODES = Object.create(null);
+  for (i = 0; i < KEYS.length; i++) {
+    CODE2KEY[KEYS[i]] = KEYS[i];
+    TRAIN_CODES[KEYS[i]] = [KEYS[i]];
+  }
+  Object.keys(ALIAS).forEach(function (a) {
+    var b = ALIAS[a];
+    if (!TR[b]) return;
+    CODE2KEY[a] = b;
+    if (TRAIN_CODES[b] && TRAIN_CODES[b].indexOf(a) < 0) TRAIN_CODES[b].push(a);
+  });
+  Object.keys(PAIRS).forEach(function (key) {
+    var p = PAIRS[key];
+    if (!TRAIN_CODES[key]) return;
+    if (p.label && !CODE2KEY[p.label]) CODE2KEY[p.label] = key;
+    (p.vars || []).forEach(function (v) {
+      var cs = v.codes || p.codes || [];
+      if (cs.length) {
+        var lab = cs.join('/');
+        if (!CODE2KEY[lab]) CODE2KEY[lab] = key;
+      }
+      cs.forEach(function (c) {
+        if (!c || CODE2KEY[c]) return;
+        CODE2KEY[c] = key;
+        if (TRAIN_CODES[key].indexOf(c) < 0) TRAIN_CODES[key].push(c);
+      });
+    });
+  });
   var ST_ID = Object.create(null), LN_SET = Object.create(null);
   var ST_LO = [], LN_LO = [], LN_PARTS = [];
   var i, N_LN = 0;
@@ -242,7 +289,8 @@
     var idx = new Array(ST.length);
     for (var k = 0; k < ST.length; k++) idx[k] = [];
     var stamp = new Int32Array(ST.length), t = 0;
-    for (var no in TR) {
+    for (var ki = 0; ki < KEYS.length; ki++) {
+      var no = KEYS[ki];
       t++;
       var vs = TR[no];
       for (var v = 0; v < vs.length; v++) {
@@ -273,7 +321,8 @@
 
   function pairSearch(aId, bId) {
     var res = [];
-    for (var no in TR) {
+    for (var ki = 0; ki < KEYS.length; ki++) {
+      var no = KEYS[ki];
       var vs = TR[no];
       for (var v = 0; v < vs.length; v++) {
         var a = vs[v], from = -1, to = -1, k;
@@ -295,7 +344,8 @@
   function trainsOnLine(name) {
     var want = name.split('/');      // 手输 "A/B" 时两条线都算
     var res = [];
-    for (var no in TR) {
+    for (var ki = 0; ki < KEYS.length; ki++) {
+      var no = KEYS[ki];
       var vs = TR[no], hit = 0;
       for (var v = 0; v < vs.length; v++) {
         var a = vs[v];
@@ -316,9 +366,13 @@
   function matchTrains(n) {
     var pre = [], has = [];
     for (var k = 0; k < KEYS.length; k++) {
-      var key = KEYS[k];
-      if (key.indexOf(n) === 0) pre.push(key);
-      else if (key.indexOf(n) > 0) has.push(key);
+      var key = KEYS[k], codes = TRAIN_CODES[key] || [key], p = false, h = false;
+      for (var j = 0; j < codes.length; j++) {
+        if (codes[j].indexOf(n) === 0) { p = true; break; }
+        if (codes[j].indexOf(n) > 0) h = true;
+      }
+      if (p) pre.push(key);
+      else if (h) has.push(key);
     }
     return { list: pre.concat(has), total: pre.length + has.length };
   }
@@ -368,8 +422,10 @@
     BU_SET = Object.create(null);
     BU_LIST = [];
     if (!META || !META.trains) return;
-    for (var no in META.trains) {
-      var bu = META.trains[no][3];
+    for (var k = 0; k < KEYS.length; k++) {
+      var no = KEYS[k], row = META.trains[no];
+      if (!row) continue;
+      var bu = row[3];
       if (!bu || !TR[no]) continue;
       if (!BU_SET[bu]) { BU_SET[bu] = []; BU_LIST.push(bu); }
       BU_SET[bu].push(no);
@@ -377,16 +433,28 @@
     BU_LIST.sort(cmp);
   }
 
+  var BU_ALIAS = {
+    '哈尔滨局': '哈局', '沈阳局': '沈局', '北京局': '京局', '太原局': '太局',
+    '呼和浩特局': '呼局', '郑州局': '郑局', '武汉局': '武局', '西安局': '西局',
+    '济南局': '济局', '上海局': '上局', '南昌局': '南局', '广州局': '广铁',
+    '南宁局': '宁局', '成都局': '成局', '昆明局': '昆局', '兰州局': '兰局',
+    '乌鲁木齐局': '乌局'
+  };
   function matchBu(raw) {
     ensureBu();
     var v = String(raw == null ? '' : raw).trim();
     if (!v || !BU_LIST || !BU_LIST.length) return { list: [], total: 0 };
-    var ex = [], pre = [], has = [];
+    var vv = BU_ALIAS[v] || '', ex = [], pre = [], has = [];
     for (var i = 0; i < BU_LIST.length; i++) {
       var n = BU_LIST[i];
       if (n === v) ex.push(n);
       else if (n.indexOf(v) === 0) pre.push(n);
       else if (n.indexOf(v) > 0) has.push(n);
+      else if (vv) {
+        if (n === vv) ex.push(n);
+        else if (n.indexOf(vv) === 0) pre.push(n);
+        else if (n.indexOf(vv) > 0) has.push(n);
+      }
     }
     var list = ex.concat(pre, has);
     return { list: list, total: list.length };
@@ -411,7 +479,7 @@
     var s = String(raw == null ? '' : raw).trim();
     if (!s) return { kind: 'empty', raw: '' };
     var n = norm(s);
-    if (TR[n]) return { kind: 'train', no: n, raw: s };
+    if (CODE2KEY[n]) return { kind: 'train', no: CODE2KEY[n], raw: s };
     if (ST_ID[s] != null) return { kind: 'station', st: ST_ID[s], raw: s };
     if (LN_SET[s] != null) return { kind: 'line', ln: s, raw: s };
     if (META) {
@@ -485,7 +553,7 @@
     ac.innerHTML = list.map(function (it) {
       if (it.t === 'train') {
         var v = TR[it.v][0];
-        return '<li data-i="' + esc(it.v) + '"><span class="ty">车次</span><b>' + runDot(it.v) + esc(it.v) + '</b>' +
+        return '<li data-i="' + esc(it.v) + '"><span class="ty">车次</span><b>' + runDot(it.v) + esc(trLabel(it.v)) + '</b>' +
           '<span class="ln"> ' + esc(stName(v[0][0])) + ' → ' +
           esc(stName(v[v.length - 1][0])) + '</span></li>';
       }
@@ -595,6 +663,7 @@
     if (kind === 'tn') return '同车底交路';
     if (kind === 'md') return '车型 · ' + arg;
     if (kind === 'bu') return '担当';
+    if (kind === 'tr') return trLabel(arg);
     return arg;
   }
 
@@ -610,6 +679,7 @@
   }
 
   function trPop(no) {
+    no = canonNo(no);
     if (!TR[no]) return '<div class="pp">没有这个车次。</div>';
     var tab = runningTab(no), v = TR[no][tab] || TR[no][0];
     var a = stName(v[0][0]), b = stName(v[v.length - 1][0]);
@@ -659,7 +729,7 @@
   function mdPop(model) {
     var list = [], descs = {}, all = META.trains;
     for (var no in all) {
-      if (all[no][0] !== model) continue;
+      if (ALIAS[no] || all[no][0] !== model) continue;
       list.push(no);
       if (all[no][1]) descs[all[no][1]] = 1;
     }
@@ -673,7 +743,7 @@
     }
     h += '<div class="ps">同车型 ' + num(list.length) + ' 个车次</div><div class="pl">' +
       list.slice(0, 40).map(function (no) {
-        return '<a href="#" data-k="' + esc(no) + '">' + esc(no) + '</a>';
+        return '<a href="#" data-k="' + esc(no) + '">' + esc(trLabel(no)) + '</a>';
       }).join('') + (list.length > 40 ? ' …' : '') + '</div>';
     return h + '</div>';
   }
@@ -684,8 +754,9 @@
     var h = '<div class="pp"><div class="pl">' + g.filter(function (t) {
       return !!TR[t];
     }).map(function (t) {
-      return t === no ? '<b>' + esc(t) + '</b>'
-        : '<a href="#" data-k="' + esc(t) + '">' + esc(t) + '</a>';
+      var tk = canonNo(t);
+      return tk === canonNo(no) ? '<b>' + esc(trLabel(tk)) + '</b>'
+        : '<a href="#" data-k="' + esc(tk) + '">' + esc(trLabel(tk)) + '</a>';
     }).join(' → ') + '</div>';
     if (m && m[1]) h += '<div class="ps">' + esc(m[1]) + '</div>';
     return h + '</div>';
@@ -752,13 +823,14 @@
     if (!bu) return '';
     var list = [];
     for (var t in META.trains) {
+      if (ALIAS[t]) continue;
       if (META.trains[t][3] === bu && TR[t]) list.push(t);
     }
     list.sort(cmp);
     var h = '<div class="pp"><div class="pl"><b>' + esc(bu) + '</b></div>' +
       '<div class="ps">同担当 ' + num(list.length) + ' 个车次</div><div class="pl">' +
       list.slice(0, 40).map(function (t) {
-        return '<a href="#" data-k="' + esc(t) + '">' + esc(t) + '</a>';
+        return '<a href="#" data-k="' + esc(t) + '">' + esc(trLabel(t)) + '</a>';
       }).join('') + (list.length > 40 ? ' …' : '') + '</div>' +
       '<div class="pl"><a href="#" data-go="' + esc(bu) + '">查看担当页 →</a></div>';
     return h + '</div>';
@@ -1691,7 +1763,7 @@
         prevPos[t.no] = [t.lat, t.lon];
         var key = 'tr:' + t.no;
         var tf = 'translate(' + x.toFixed(1) + ',' + y.toFixed(1) + ') rotate(' + ang.toFixed(1) + ')';
-        var txtHtml = esc(t.no) + (spdText ? ' <tspan class="spd' + (dwellMap ? ' dwell' : '') + '">' + spdText + '</tspan>' : '');
+        var txtHtml = esc(trLabel(t.no)) + (spdText ? ' <tspan class="spd' + (dwellMap ? ' dwell' : '') + '">' + spdText + '</tspan>' : '');
         var a = existing[key];
         if (a) {
           var g = a.querySelector('.mp-train'), txt = a.querySelector('text');
@@ -1718,7 +1790,7 @@
             '<path d="M0,' + (-tri).toFixed(1) + ' L' + (tri * 0.8).toFixed(1) + ',' + tri.toFixed(1) +
             ' L' + (-tri * 0.8).toFixed(1) + ',' + tri.toFixed(1) + ' Z" fill="' + col + '" stroke="#fff"' +
             ' stroke-width="1.2" vector-effect="non-scaling-stroke" stroke-linejoin="round"></path>' +
-            '<title>' + esc(t.no) + '</title></g>' +
+            '<title>' + esc(trLabel(t.no)) + '</title></g>' +
             '<text x="' + pos[0].toFixed(1) + '" y="' + pos[1].toFixed(1) + '" text-anchor="' + pos[2] +
             '" font-size="' + fs.toFixed(1) + '" fill="' + txtCol + '" font-weight="600" stroke="#fbfcfe"' +
             ' stroke-width="' + (2.5 * kUnit).toFixed(1) + '" paint-order="stroke">' + txtHtml + '</text></a>');
@@ -2692,8 +2764,9 @@
   }
 
   function resTrain(no, attrs) {
+    no = canonNo(no);
     var v = TR[no][0];
-    return '<li><a href="#" data-k="' + esc(no) + '"' + (attrs || '') + '><b>' + runDot(no) + esc(no) + '</b>' +
+    return '<li><a href="#" data-k="' + esc(no) + '"' + (attrs || '') + '><b>' + runDot(no) + esc(trLabel(no)) + '</b>' +
       rtSpan(stName(v[0][0]), stName(v[v.length - 1][0]), no, 0) +
       liveSpan(no, 0) +
       '<span class="rm">' + num(v[v.length - 1][2]) + ' km · ' + v.length + ' 站</span></a></li>';
@@ -2854,8 +2927,8 @@
     var pu = 0, dv = 0;
     var byLine = {}, byStation = {}, cand = [];
     var longest = { no: '', v: -1 }, farthest = { no: '', v: -1 };
-    for (var no in TR) {
-      if (!Object.prototype.hasOwnProperty.call(TR, no)) continue;
+    for (var ki = 0; ki < KEYS.length; ki++) {
+      var no = KEYS[ki];
       var vs = TR[no] || [];
       for (var vi = 0; vi < vs.length; vi++) {
         var st = vs[vi] || [];
@@ -2899,15 +2972,15 @@
     var stationTxt = ts.k && ts.k.charAt(ts.k.length - 1) !== '站' ? ts.k + '站' : ts.k;
     hdRender([
       '普速 <b>' + pu + '</b> · 动车 <b>' + dv + '</b>',
-      fast.no ? '<a href="#" data-stat-go="' + esc(fast.no) + '">' + esc(fast.no) + '</a>' +
+      fast.no ? '<a href="#" data-stat-go="' + esc(fast.no) + '">' + esc(trLabel(fast.no)) + '</a>' +
         (fast.v >= 0 ? ' <b>' + fast.v + ' km/h</b>' : '') : '—',
       tl.k ? '<a href="#" data-stat-go="' + esc(tl.k) + '">' + esc(tl.k) + '</a> <b>' + tl.v + '</b>' : '—',
       ts.k ? '<a href="#" data-stat-go="' + esc(ts.k) + '">' + esc(stationTxt) + '</a> <b>' + ts.v + '</b>' : '—',
       longest.no ?
-        '<a href="#" data-stat-go="' + esc(longest.no) + '">' + esc(longest.no) + '次</a> <b>' + durLong(longest.v) + '</b>' +
+        '<a href="#" data-stat-go="' + esc(longest.no) + '">' + esc(trLabel(longest.no)) + '次</a> <b>' + durLong(longest.v) + '</b>' +
         (longest.rem != null ? '，剩余 ' + durLong(longest.rem) : '') : '—',
       farthest.no ?
-        '<a href="#" data-stat-go="' + esc(farthest.no) + '">' + esc(farthest.no) + '次</a> <b>' + num(Math.round(farthest.v)) + ' km</b>' +
+        '<a href="#" data-stat-go="' + esc(farthest.no) + '">' + esc(trLabel(farthest.no)) + '次</a> <b>' + num(Math.round(farthest.v)) + ' km</b>' +
         (farthest.rem != null ? '，剩余里程 ' + num(Math.round(farthest.rem)) + ' km' : '') : '—'
     ]);
   }
@@ -2977,7 +3050,7 @@
       if (!matchTrains(norm(raw)).total && !matchStations(raw).total && !matchLines(raw).total &&
           !(META && matchBu(raw).total)) return;
     }
-    qhPush(p.kind === 'train' ? p.no : p.raw);
+    qhPush(p.kind === 'train' ? trLabel(p.no, 0) : p.raw);
   }
 
   function runDot(no, tab) {
@@ -3132,7 +3205,7 @@
     }
 
     var head = '<div class="head">' +
-      '<span class="no">' + runDot(no, tab) + esc(no) + '</span>' +
+      '<span class="no">' + runDot(no, tab) + esc(trLabel(no, tab)) + '</span>' +
       '<span class="route">' + stLink(first[0]) +
       '<i>→</i>' + stLink(last[0]) + '</span>' +
       mapBtn() +
@@ -3186,6 +3259,27 @@
       }
     }
 
+    var pi = pairVar(no, tab), pv = pi && pi.v;
+    var codes = pv ? (pv.codes || pi.p.codes || []) : [];
+    var hasCode = !!(pv && pv.chg && pv.chg.length && codes.length);
+    var codeText = [], revSet = {};
+    if (hasCode) {
+      var cur = pv.start || 0, chgAt = {};
+      if (cur < 0 || cur >= codes.length) cur = 0;
+      (pv.chg || []).forEach(function (x) { chgAt[x[0]] = x[1]; });
+      for (var ci = 0; ci < st.length; ci++) {
+        if (chgAt[ci] != null) {
+          var nxt = chgAt[ci];
+          if (nxt < 0 || nxt >= codes.length) nxt = cur;
+          codeText[ci] = codes[cur] + '/' + codes[nxt];
+          cur = nxt;
+        } else {
+          codeText[ci] = codes[cur];
+        }
+      }
+    }
+    if (pv && pv.rev) pv.rev.forEach(function (idx) { revSet[idx] = 1; });
+
     var rows = st.map(function (s, idx) {
       var line = lnName(s[1]);
       var parts = line.split('/');
@@ -3210,7 +3304,9 @@
       return '<tr' + (trCls.length ? ' class="' + trCls.join(' ') + '"' : '') + '>' +
         '<td class="n">' + (idx + 1) + '</td>' +
         '<td><div class="st"><span class="dot"></span>' + stLink(s[0]) +
-        (chg ? '<span class="tag">换线</span>' : '') + pick + '</div></td>' +
+        (chg ? '<span class="tag">换线</span>' : '') +
+        (revSet[idx] ? '<span class="tag rev">调</span>' : '') + pick + '</div></td>' +
+        (hasCode ? '<td class="tc">' + esc(codeText[idx]) + '</td>' : '') +
         '<td class="tm">' + (e ? fmtT(e[1]) : dash) + '</td>' +
         '<td class="tm">' + (e ? fmtT(e[2]) : dash) + '</td>' +
         '<td class="' + cls + '">' + lnLink(line) + '</td>' +
@@ -3219,13 +3315,17 @@
     }).join('');
 
     var hasT = !!(TM[no] && TM[no][tab] && TM[no][tab].length);
-    var note = hasT ? '<div class="note">到点 / 发点为办客站时刻，<b>+1</b> 表示次日；' +
-      '「—」为途经不办客站（无到发时刻）。均速列为相邻两个办客站之间的平均时速，停站时间不计。</div>' : '';
+    var noteParts = [];
+    if (hasT) noteParts.push('到点 / 发点为办客站时刻，<b>+1</b> 表示次日；' +
+      '「—」为途经不办客站（无到发时刻）。均速列为相邻两个办客站之间的平均时速，停站时间不计。');
+    if (hasCode) noteParts.push('车次列在变号站显示 旧号/新号，<b>调</b> 为调向站。');
+    var note = noteParts.length ? '<div class="note">' + noteParts.join(' ') + '</div>' : '';
 
     out.innerHTML = '<section class="card' + (MAP_OPEN ? '' : ' mapoff') + '">' + head + headStatus +
       '<div class="chips" id="chips"></div>' +
       strip + tabs + note +
       '<div class="cols"><div class="colmain"><div class="tw"><table><thead><tr><th class="n">#</th><th>车站</th>' +
+      (hasCode ? '<th class="tc">车次</th>' : '') +
       '<th class="tm">到点</th><th class="tm">发点</th><th>线路</th>' +
       '<th class="r">里程 km</th>' + (timedIdx.length ? '<th class="r sp">均速 km/h</th>' : '') +
       '</tr></thead><tbody>' + rows + '</tbody></table></div></div>' +
@@ -3248,7 +3348,7 @@
         paint();
       });
     }
-    document.title = no + ' ' + stName(first[0]) + '→' + stName(last[0]) + ' · 列车经由查询';
+    document.title = trLabel(no, tab) + ' ' + stName(first[0]) + '→' + stName(last[0]) + ' · 列车经由查询';
   }
 
   function resultsView() {
@@ -3438,7 +3538,7 @@
       var info = atStation(no, sid);
       var e = timeAt(no, info.vi, info.k);
       var pt = e ? (e[1] != null ? e[1] : e[2]) : passTime(no, info.vi, info.k);
-      return '<li><a href="#" data-k="' + esc(no) + '" data-hl="' + sid + '"><b>' + runDot(no) + esc(no) + '</b>' +
+      return '<li><a href="#" data-k="' + esc(no) + '" data-hl="' + sid + '"><b>' + runDot(no) + esc(trLabel(no)) + '</b>' +
         rtSpan(stName(info.from), stName(info.to), no, info.vi) +
         liveSpan(no, info.vi) +
         (e ? '<span class="tm">' + fmtT(e[1]) + ' / ' + fmtT(e[2]) + '</span>' : '') +
@@ -3454,7 +3554,7 @@
     if (!filtered.length) return '<div class="err">没有符合筛选条件的车次。</div>';
     var h = '<ul class="res">' + filtered.slice(0, LIST_LIMIT).map(function (x) {
       var v = TR[x.no][0];
-      return '<li><a href="#" data-k="' + esc(x.no) + '"><b>' + runDot(x.no) + esc(x.no) + '</b>' +
+      return '<li><a href="#" data-k="' + esc(x.no) + '"><b>' + runDot(x.no) + esc(trLabel(x.no)) + '</b>' +
         rtSpan(stName(v[0][0]), stName(v[v.length - 1][0]), x.no, 0) +
         liveSpan(x.no, 0) +
         '<span class="rm">经 ' + x.n + ' 站</span></a></li>';
@@ -3538,7 +3638,7 @@
     } else {
       html += '<ul class="res">' + list.slice(0, LIST_LIMIT).map(function (no) {
         var v = TR[no][0];
-        return '<li><a href="#" data-k="' + esc(no) + '"><b>' + runDot(no) + esc(no) + '</b>' +
+        return '<li><a href="#" data-k="' + esc(no) + '"><b>' + runDot(no) + esc(trLabel(no)) + '</b>' +
           rtSpan(stName(v[0][0]), stName(v[v.length - 1][0]), no, 0) +
           liveSpan(no, 0) +
           '<span class="rm">' + v.length + ' 站 · ' + num(v[v.length - 1][2]) + ' km</span></a></li>';
@@ -3633,7 +3733,7 @@
           if (ea && eb && eb[1] >= ea[2]) tt += ' · ' + durTxt(eb[1] - ea[2]);
         }
         return '<li><a href="#" data-k="' + esc(x.no) + '" data-pf="' + aId + '" data-pt="' + bId + '">' +
-          '<b>' + runDot(x.no) + esc(x.no) + '</b>' +
+          '<b>' + runDot(x.no) + esc(trLabel(x.no)) + '</b>' +
           '<span class="rt">' + esc(an) + ' → ' + esc(bn) + '</span>' +
           liveSpan(x.no, x.vi) +
           (tt ? '<span class="tm">' + tt + '</span>' : '') +
@@ -3652,7 +3752,7 @@
       '</b> 相关的车次、车站或线路';
     if (sug.length) {
       html += '<div style="margin-top:10px">你是不是想查：' + sug.map(function (it) {
-        return '<a href="#" data-go="' + esc(it.v) + '">' + esc(it.v) + '</a>';
+        return '<a href="#" data-go="' + esc(it.v) + '">' + esc(it.t === 'train' ? trLabel(it.v) : it.v) + '</a>';
       }).join(' · ') + '</div>';
     }
     out.innerHTML = html + '</div></section>';
@@ -3676,6 +3776,7 @@
   /* ---------------- 导航 ---------------- */
   function openTrain(no, hl) {
     LIST_LIMIT = MAX_LIST;
+    no = canonNo(no);
     if (!TR[no]) {
       S = { kind: 'results', q: norm(no), raw: no };
       paint();
@@ -3683,7 +3784,7 @@
       return;
     }
     S = { kind: 'train', no: no, tab: 0, hl: hl || null, raw: no };
-    q.value = no;
+    q.value = trLabel(no, 0);
     hideAc();
     paint();
     setHash('#' + encodeURIComponent(no), true);
@@ -3699,7 +3800,7 @@
       setHash(location.pathname + location.search);
       return;
     }
-    q.value = p.kind === 'train' ? p.no : p.raw;
+    q.value = p.kind === 'train' ? trLabel(p.no, 0) : p.raw;
     if (fromSearch) qhRecord(p);
     paint();
     setHash(p.kind === 'train' ? '#' + encodeURIComponent(p.no)
@@ -3711,7 +3812,7 @@
     LIST_LIMIT = MAX_LIST;
     S = p;
     paint();
-    q.value = p.kind === 'train' ? p.no : (p.raw || '');
+    q.value = p.kind === 'train' ? trLabel(p.no, 0) : (p.raw || '');
   }
 
   /* ---------------- 事件 ---------------- */
